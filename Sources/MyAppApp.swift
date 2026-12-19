@@ -1,7 +1,7 @@
 import SwiftUI
 
 @main
-struct MyAppApp: App {
+struct MeterManualApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView()
