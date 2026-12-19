@@ -35,7 +35,10 @@ jobs:
             fi
           done
           if [ -z "$chosen" ]; then
-            echo "::error::No Xcode 26+ with a valid toolchain found"
+            chosen=$(ls -d /Applications/Xcode.app 2>/dev/null || true)
+          fi
+          if [ -z "$chosen" ]; then
+            echo "::error::No Xcode found"
             exit 1
           fi
           sudo xcode-select -s "$chosen/Contents/Developer"
@@ -45,11 +48,24 @@ jobs:
         run: brew install xcodegen
 
       - name: Generate Xcode project
-        env:
-          TEAM_ID: ${{ vars.TEAM_ID }}
         run: xcodegen generate
 
+      - name: Compile only (no signing) —— compile 动作专用
+        if: inputs.action == 'compile'
+        env:
+          SCHEME: ${{ vars.APP_SCHEME || 'MyApp' }}
+        run: |
+          xcodebuild build \
+            -project MyApp.xcodeproj \
+            -scheme "$SCHEME" \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO
+          echo "✅ 编译验证通过（未签名、无需 Team ID）"
+
       - name: Write App Store Connect API key
+        if: inputs.action != 'compile'
         env:
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
         run: |
@@ -57,20 +73,85 @@ jobs:
           printf '%s' "$ASC_KEY_P8" > "$RUNNER_TEMP/asc/AuthKey.p8"
           chmod 600 "$RUNNER_TEMP/asc/AuthKey.p8"
 
-      - name: Fill team ID into ExportOptions
-        env:
-          TEAM_ID: ${{ vars.TEAM_ID }}
-        run: |
-          sed -i '' "s/TEAM_ID_PLACEHOLDER/${TEAM_ID}/" ci/ExportOptions.plist
-          grep -A1 teamID ci/ExportOptions.plist
-
-      - name: Archive
+      - name: Auto-detect Team ID from API key
+        if: inputs.action != 'compile'
         env:
           KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-          TEAM_ID: ${{ vars.TEAM_ID }}
+        run: |
+          # 用 API Key 调 App Store Connect API，从 JWT 的 kid 关联信息里找 team
+          # App Store Connect 没有直接的 team 端点，但证书列表的 relationships 会带 team id
+          python3 - <<'PY'
+          import base64, json, time, urllib.request, os, re
+          # 读取私钥（CI 里已写到 runner temp）
+          import subprocess
+          p8 = open(os.environ['RUNNER_TEMP'] + '/asc/AuthKey.p8','rb').read()
+          # 用 openssl 生成 ES256 JWT（避免依赖第三方库）
+          def b64(d): return base64.urlsafe_b64encode(d).rstrip(b'=').decode()
+          now = int(time.time())
+          header = b64(json.dumps({'alg':'ES256','kid':os.environ['KEY_ID'],'typ':'JWT'},separators=(',',':')).encode())
+          payload = b64(json.dumps({'iss':os.environ['ISSUER_ID'],'iat':now,'exp':now+1200,'aud':'appstoreconnect-v1'},separators=(',',':')).encode())
+          signing_input = header + '.' + payload
+          open('/tmp/jwt.txt','w').write(signing_input)
+          der = subprocess.check_output(['openssl','dgst','-sha256','-sign',os.environ['RUNNER_TEMP']+'/asc/AuthKey.p8','/tmp/jwt.txt'])
+          # DER -> P1363
+          def readlen(b, i):
+              n = b[i]; i += 1
+              if n & 0x80:
+                  k = n & 0x7f; n = int.from_bytes(b[i:i+k],'big'); i += k
+              return n, i
+          assert der[0] == 0x30
+          _, i = readlen(der, 2)
+          assert der[i] == 0x02
+          rl, i = readlen(der, i+1); r = int.from_bytes(der[i:i+rl],'big'); i += rl
+          assert der[i] == 0x02
+          sl, i = readlen(der, i+1); s = int.from_bytes(der[i:i+sl],'big')
+          sig = b64(r.to_bytes(32,'big') + s.to_bytes(32,'big'))
+          token = signing_input + '.' + sig
+          req = urllib.request.Request('https://api.appstoreconnect.apple.com/v1/certificates?limit=1')
+          req.add_header('Authorization','Bearer '+token)
+          try:
+              data = json.load(urllib.request.urlopen(req, timeout=30))
+              # 从 included 的 team 关系里取 id
+              team = None
+              for inc in data.get('included', []):
+                  if inc.get('type') == 'teams':
+                      team = inc.get('id'); break
+              if not team:
+                  for item in data.get('data', []):
+                      rel = item.get('relationships', {}).get('team', {}).get('data', {})
+                      if rel.get('id'): team = rel['id']; break
+              if team:
+                  open(os.environ['GITHUB_ENV'],'a').write('TEAM_ID='+team+'\n')
+                  print('Detected TEAM_ID:', team)
+              else:
+                  print('::warning::Team ID not found from certificates; will rely on API-key signing')
+          except Exception as e:
+              print('::warning::Team ID detection failed:', e)
+          PY
+
+      - name: Archive
+        if: inputs.action != 'compile'
+        env:
+          KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           SCHEME: ${{ vars.APP_SCHEME || 'MyApp' }}
         run: |
+          EXTRA=""
+          if [ -n "$TEAM_ID" ]; then
+            EXTRA="DEVELOPMENT_TEAM=$TEAM_ID"
+            # 同步写进 ExportOptions
+            sed -i '' "s/TEAM_ID_PLACEHOLDER/${TEAM_ID}/" ci/ExportOptions.plist
+          else
+            # 无 team id 时移除该键，让 xcodebuild 用 API key 自动签名
+            python3 - <<'PY'
+          import plistlib
+          p='ci/ExportOptions.plist'
+          d=plistlib.load(open(p,'rb'))
+          if d.get('teamID')=='TEAM_ID_PLACEHOLDER': d.pop('teamID',None)
+          plistlib.dump(d,open(p,'wb'))
+          PY
+          fi
           xcodebuild archive \
             -project MyApp.xcodeproj \
             -scheme "$SCHEME" \
@@ -81,9 +162,9 @@ jobs:
             -authenticationKeyPath "$RUNNER_TEMP/asc/AuthKey.p8" \
             -authenticationKeyID "$KEY_ID" \
             -authenticationKeyIssuerID "$ISSUER_ID" \
-            DEVELOPMENT_TEAM="$TEAM_ID" \
             CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
-            CODE_SIGN_STYLE=Automatic
+            CODE_SIGN_STYLE=Automatic \
+            $EXTRA
 
       - name: Export & upload to App Store Connect
         if: github.event_name == 'push' || inputs.action != 'compile'
