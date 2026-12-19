@@ -75,6 +75,21 @@ gh workflow run ios.yml -f action=release
 - `xtool/setup-windows.ps1` — Windows 侧 USB 透传辅助脚本
 - xtool 用 SwiftPM 项目（不是本仓库的 XcodeGen 工程），把 SwiftUI 代码在两套项目间保持一致即可。它不替代上架流程。
 
+## 实测验证记录（2026-12，已跑通）
+
+本脚手架在真实账号上完整跑通「编译 → 签名 → 上传 TestFlight」。首次上架踩过的坑，按出现顺序：
+
+1. **`Cloud signing permission error`**（导出失败）：API Key 角色不是 Admin。App Manager 只能编译签名，不能创建分发证书。重新生成 Key 时角色必须选 **Admin**（中文界面「管理员」）。
+   - 验证 Key 权限的方法：用该 Key 调 `POST /v1/certificates` 创建 `IOS_DISTRIBUTION` 证书，返回 201 = Admin 有效，403 = 权限不足。
+2. **缺图标 / 缺屏幕方向**：`Missing CFBundleIconName`、`Missing required icon 120x120/152x152`、`No orientations were specified`。
+   - 必须在 `AppIcon.appiconset` 放全套 PNG（20/29/40/58/60/76/80/87/120/152/167/180/1024），并在 `Contents.json` 声明。
+   - `project.yml` 需加 `INFOPLIST_KEY_CFBundleIconName: AppIcon` 和 `INFOPLIST_KEY_UISupportedInterfaceOrientations`（含 iPad 变体）。
+3. **1024 图标不识别**：`Contents.json` 里 1024 条目要用 `"idiom": "universal"`，用 `"ios"` 会被 actool 判为 `Unknown idiom value` 导致图标丢失。
+4. **XcodeGen `Unknown key "resources"`**：把 `resources` 并入 `sources` 更稳妥。
+5. **Team ID 从证书里取**：App Store Connect API 没有直接暴露 Team ID 的端点。解析账号内任一开发证书的 `certificateContent`（base64 DER），其 X.509 subject 的 `OU` 字段就是 Team ID。比网页找更快。
+
+一个不阻塞的警告：若用 iOS 26.x SDK 构建，Apple 提示 2027 年 4 月起须用 iOS 27 SDK（Xcode 27+）上传。到时升级 runner 上的 Xcode 即可。
+
 ## 文件说明
 
 - `project.yml` — 工程唯一来源，XcodeGen 用它生成 `.xcodeproj`
