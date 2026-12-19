@@ -1,0 +1,22 @@
+# 工程文件由 XcodeGen 在 CI 现场生成，绝不提交
+*.xcodeproj/
+*.xcworkspace/
+
+# 构建产物
+build/
+DerivedData/
+*.xcarchive
+*.ipa
+
+# 签名密钥，绝不提交
+*.p8
+*.p12
+*.mobileprovision
+run.env
+*.xcworkspace/xcuserdata/
+Hello/
+Build/
+
+# 系统文件
+.DS_Store
+*.swp
